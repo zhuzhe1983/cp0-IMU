@@ -1,0 +1,15 @@
+[package]
+name = "cp0-imu"
+version = "0.2.0"
+edition = "2024"
+description = "Hyper-realistic skeuomorphic spirit level (IMU) for M5Stack CardputerZero"
+license = "MIT"
+
+[dependencies]
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

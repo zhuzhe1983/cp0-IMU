@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=IMU
+Comment=Skeuomorphic precision spirit level using the built-in BMI270 IMU
+Exec=/usr/share/APPLaunch/bin/cp0-imu
+Icon=share/images/cp0-imu.png
+Terminal=false
+Categories=Utility;
