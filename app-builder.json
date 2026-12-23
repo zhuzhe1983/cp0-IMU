@@ -4,7 +4,7 @@
   "package": "cp0-imu",
   "package_name": "cp0-imu",
   "bin_name": "cp0-imu",
-  "version": "0.2.0-m5stack1",
+  "version": "0.2.1-m5stack1",
   "maintainer": "Zhu Zhe <zhuzhe1983@users.noreply.github.com>",
   "homepage": "https://github.com/zhuzhe1983/cp0-IMU",
   "description": "Ultra-skeuomorphic precision spirit level for CardputerZero powered by the built-in BMI270 IMU, featuring 5 cohesive physical material styles (Wood, Tool Plastic, Brass, Aluminum, Carbon Fiber), each automatically switching across Z-Flat / X-Horizontal / Y-Vertical orientations with real fluid physics and tactile level acoustics.",

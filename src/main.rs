@@ -268,12 +268,12 @@ fn main() {
             ));
         }
 
-        let err_deg = if state.layout.is_flat() {
-            state.primary_deg.hypot(state.secondary_deg)
-        } else {
-            state.primary_deg.abs()
-        };
-        sound.update_level_audio(err_deg, state.is_level, state.held);
+        sound.update_level_audio(
+            state.primary_deg,
+            state.secondary_deg,
+            state.layout.is_flat(),
+            state.held,
+        );
 
         let toast_msg = match &toast {
             Some((msg, until)) if Instant::now() < *until => Some(msg.as_str()),

@@ -1,28 +1,42 @@
-//! Tactile & acoustic spirit-level sound synthesizer tuned for CardputerZero's ES8389 speaker.
+//! Real-time continuous streaming acoustic level guidance engine tuned for CardputerZero's ES8389.
 //!
-//! Plays clean, zero-pop soft-envelope tones asynchronously over PipeWire (`pw-cat`)
-//! with ALSA (`aplay`) fallback:
-//! - Level lock-in: delicate dual-harmonic glass crystal chime when settling within +/-0.35 deg
-//!   (with smart hysteresis so resting near the boundary never spams).
-//! - Guided approach ticks: subtle soft wood/sonar ticks whose pitch rises as you actively
-//!   tilt toward 0.0 deg inside 0.5..4.0 deg (automatically quiet when device is stationary!).
-//! - Tactile mechanical micro-switch detent on button presses & orientation switches.
-//! - Rising/falling two-tone confirmation chimes for Zero / Hold / Calibrate.
+//! Uses a single persistent PipeWire (`pw-cat`) / ALSA (`aplay`) raw PCM stream so pitch,
+//! pulse rate, and steady-tone transitions are phase-continuous, zero-click, and zero-latency:
+//!
+//! - **1D Modes (Horizontal / Vertical Plumb)**:
+//!   - `|angle| > 12°`: silent.
+//!   - `0.35° < |angle| <= 12°`: parking-radar / laser-level style sonar beeps whose repetition
+//!     rate accelerates smoothly from ~1.6 Hz (far) up to ~13.5 Hz (very close) while pitch rises
+//!     from 520 Hz to 980 Hz.
+//!   - `|angle| <= 0.35°` (dead level `0.0°`): transitions seamlessly into a continuous steady
+//!     crystal tone (`1046.5 Hz` C6 with warm harmonic shimmer) for as long as level is held.
+//!
+//! - **2D Flat Mode (Bullseye X + Y Dual-Axis Guidance)**:
+//!   - **X-axis (Left–Right)** drives a warm lower voice (`330..500 Hz` pulsing -> steady `523.25 Hz` C5 when `|X| <= 0.45°`).
+//!   - **Y-axis (Front–Back)** drives a bright upper voice (`620..760 Hz` pulsing -> steady `783.99 Hz` G5 when `|Y| <= 0.45°`).
+//!   - When BOTH X and Y are level, the two steady tones fuse with a soft `1046.5 Hz` (C6)
+//!     octave harmonic into a continuous, crystal-clear chord.
+//!
+//! - **UI Feedback Cues**: mechanical key click, mode switch detent, zero/hold/calibrate chimes
+//!   are mixed directly into the same stream with conservative ES8389-safe peak (`<= 0.24`).
 
 use std::f32::consts::TAU;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, SyncSender};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const SAMPLE_RATE: u32 = 24_000;
+const CHUNK_SAMPLES: usize = 384; // 16ms real-time audio quantum
+const ACTIVE_RANGE_DEG: f32 = 12.0;
+const LOCK_1D_DEG: f32 = 0.35;
+const LOCK_2D_AXIS_DEG: f32 = 0.45;
 
 #[derive(Clone, Copy, Debug)]
 pub enum SoundCue {
-    LevelLock,
-    ProximityTick { closeness: f32 }, // 0.0 (far ~4 deg) .. 1.0 (near ~0.4 deg)
     KeyClick,
     ModeSwitch,
     ConfirmUp,
@@ -30,40 +44,61 @@ pub enum SoundCue {
     Calibrated,
 }
 
+#[derive(Clone, Copy)]
+struct SharedState {
+    enabled: bool,
+    held: bool,
+    is_2d: bool,
+    primary_deg: f32,
+    secondary_deg: f32,
+    pending_cue: Option<SoundCue>,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            held: false,
+            is_2d: false,
+            primary_deg: 90.0,
+            secondary_deg: 90.0,
+            pending_cue: None,
+        }
+    }
+}
+
 pub struct SoundEngine {
     enabled: bool,
-    tx: Option<SyncSender<SoundCue>>,
-    // Level chime state machine (hysteresis + settle time)
-    level_armed: bool,
-    in_level_since: Option<Instant>,
-    // Proximity tick tracking (only ticks while actively approaching level!)
-    last_angle_abs: f32,
-    last_motion_at: Instant,
-    last_tick_at: Instant,
+    shared: Arc<Mutex<SharedState>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for SoundEngine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl SoundEngine {
     pub fn start(enabled: bool) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<SoundCue>(6);
-        let backend = detect_audio_backend();
-        if let Some(backend) = backend {
+        let shared = Arc::new(Mutex::new(SharedState {
+            enabled,
+            ..SharedState::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        if let Some(backend) = detect_audio_backend() {
+            let shared_bg = Arc::clone(&shared);
+            let stop_bg = Arc::clone(&stop);
             let _ = thread::Builder::new()
                 .name("cp0-imu-audio".into())
-                .spawn(move || {
-                    for cue in rx {
-                        let pcm = synthesize_cue(cue);
-                        play_pcm(&backend, &pcm);
-                    }
-                });
+                .spawn(move || audio_thread_loop(backend, shared_bg, stop_bg));
         }
+
         Self {
             enabled,
-            tx: Some(tx),
-            level_armed: false,
-            in_level_since: None,
-            last_angle_abs: 90.0,
-            last_motion_at: Instant::now() - Duration::from_secs(5),
-            last_tick_at: Instant::now() - Duration::from_secs(5),
+            shared,
+            stop,
         }
     }
 
@@ -73,8 +108,11 @@ impl SoundEngine {
 
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
-        if on {
-            self.play(SoundCue::ConfirmUp);
+        if let Ok(mut st) = self.shared.lock() {
+            st.enabled = on;
+            if on {
+                st.pending_cue = Some(SoundCue::ConfirmUp);
+            }
         }
     }
 
@@ -82,63 +120,319 @@ impl SoundEngine {
         if !self.enabled {
             return;
         }
-        if let Some(tx) = &self.tx {
-            let _ = tx.try_send(cue);
+        if let Ok(mut st) = self.shared.lock() {
+            st.pending_cue = Some(cue);
         }
     }
 
-    /// Call every frame (~60Hz) with the active error magnitude in degrees (`0.0` = dead level).
-    pub fn update_level_audio(&mut self, error_deg: f32, is_level: bool, held: bool) {
-        if held || !self.enabled {
-            self.in_level_since = None;
-            return;
+    /// Update continuous radar / dual-axis acoustic parameters every frame (~60 Hz).
+    pub fn update_level_audio(
+        &mut self,
+        primary_deg: f32,
+        secondary_deg: f32,
+        is_2d: bool,
+        held: bool,
+    ) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.enabled = self.enabled;
+            st.held = held;
+            st.is_2d = is_2d;
+            st.primary_deg = primary_deg;
+            st.secondary_deg = secondary_deg;
         }
-        let now = Instant::now();
+    }
+}
 
-        // Detect active hand movement so a stationary device sitting on a 2-deg desk stays silent.
-        let delta = (error_deg - self.last_angle_abs).abs();
-        let approaching = error_deg < self.last_angle_abs - 0.015;
-        if delta > 0.04 {
-            self.last_motion_at = now;
+/// Phase-continuous single-axis radar/lock voice.
+struct RadarVoice {
+    osc_phase: f32,
+    harm_phase: f32,
+    pulse_phase: f32,
+    smooth_freq: f32,
+    smooth_amp: f32,
+}
+
+impl RadarVoice {
+    fn new(init_freq: f32) -> Self {
+        Self {
+            osc_phase: 0.0,
+            harm_phase: 0.0,
+            pulse_phase: 0.0,
+            smooth_freq: init_freq,
+            smooth_amp: 0.0,
         }
-        self.last_angle_abs = error_deg;
+    }
 
-        // Hysteresis re-arm once tilted away past 1.1 deg.
-        if error_deg > 1.1 {
-            self.level_armed = true;
+    /// Generate one sample for an axis error `err_abs` in degrees.
+    #[allow(clippy::too_many_arguments)]
+    fn next_sample(
+        &mut self,
+        err_abs: f32,
+        lock_deg: f32,
+        freq_far: f32,
+        freq_near: f32,
+        freq_lock: f32,
+        rate_far_hz: f32,
+        rate_near_hz: f32,
+        gain: f32,
+        active: bool,
+    ) -> f32 {
+        let dt = 1.0 / SAMPLE_RATE as f32;
+        let (target_freq, target_amp) = if !active || err_abs > ACTIVE_RANGE_DEG {
+            self.pulse_phase = 0.0;
+            (freq_far, 0.0)
+        } else if err_abs <= lock_deg {
+            // Dead level -> continuous steady lock tone!
+            self.pulse_phase = 0.0;
+            (freq_lock, gain)
+        } else {
+            // Accelerating proximity beeps: closer to 0 -> faster repetition & higher pitch.
+            let closeness = (1.0 - (err_abs - lock_deg) / (ACTIVE_RANGE_DEG - lock_deg)).clamp(0.0, 1.0);
+            let curve = closeness.powf(1.45);
+            let rate = rate_far_hz + (rate_near_hz - rate_far_hz) * curve;
+            let freq = freq_far + (freq_near - freq_far) * curve;
+
+            self.pulse_phase = (self.pulse_phase + rate * dt) % 1.0;
+
+            // Smooth cosine-edged beep window (duty increases gently from 34% to 56% as it speeds up)
+            let duty = 0.34 + 0.22 * curve;
+            let edge = 0.06_f32.min(duty * 0.3);
+            let gate = if self.pulse_phase < duty {
+                let atk = (self.pulse_phase / edge).min(1.0);
+                let rel = ((duty - self.pulse_phase) / edge).min(1.0);
+                let w = atk.min(rel);
+                // Smooth half-cosine S-curve
+                0.5 - 0.5 * (w * std::f32::consts::PI).cos()
+            } else {
+                0.0
+            };
+            (freq, gain * (0.68 + 0.32 * closeness) * gate)
+        };
+
+        // Smooth pitch & amplitude to guarantee zero clicks/pops even across rapid tilts
+        self.smooth_freq += (target_freq - self.smooth_freq) * 0.015;
+        self.smooth_amp += (target_amp - self.smooth_amp) * 0.04;
+
+        self.osc_phase = (self.osc_phase + TAU * self.smooth_freq * dt) % TAU;
+        self.harm_phase = (self.harm_phase + TAU * self.smooth_freq * 2.0 * dt) % TAU;
+
+        if self.smooth_amp < 1e-4 {
+            return 0.0;
         }
+        (0.84 * self.osc_phase.sin() + 0.16 * self.harm_phase.sin()) * self.smooth_amp
+    }
+}
 
-        if is_level {
-            match self.in_level_since {
-                None => self.in_level_since = Some(now),
-                Some(since) if self.level_armed && now.duration_since(since) >= Duration::from_millis(140) => {
-                    self.level_armed = false;
-                    self.play(SoundCue::LevelLock);
-                }
-                _ => {}
+struct LiveStream {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+impl LiveStream {
+    fn open(backend: &AudioBackend) -> Option<Self> {
+        let mut cmd = match backend {
+            AudioBackend::PipeWire {
+                program,
+                runtime_dir,
+            } => {
+                let mut c = Command::new(program);
+                c.args([
+                    "--playback",
+                    "--rate",
+                    "24000",
+                    "--channels",
+                    "1",
+                    "--format",
+                    "s16",
+                    "--raw",
+                    "--latency",
+                    "20ms",
+                    "-",
+                ]);
+                c.env("XDG_RUNTIME_DIR", runtime_dir);
+                c
             }
-            return;
-        }
-        self.in_level_since = None;
-
-        // Gentle rising proximity ticks while actively leveling within 0.45..4.2 degrees.
-        if error_deg > 0.45
-            && error_deg <= 4.2
-            && (approaching || now.duration_since(self.last_motion_at) < Duration::from_millis(260))
-        {
-            let closeness = (1.0 - (error_deg - 0.45) / 3.75).clamp(0.0, 1.0);
-            let interval_ms = (340.0 - 180.0 * closeness) as u64;
-            if now.duration_since(self.last_tick_at) >= Duration::from_millis(interval_ms) {
-                self.last_tick_at = now;
-                self.play(SoundCue::ProximityTick { closeness });
+            AudioBackend::Alsa { program } => {
+                let mut c = Command::new(program);
+                c.args(["-q", "-f", "S16_LE", "-r", "24000", "-c", "1", "-t", "raw"]);
+                c
             }
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        Some(Self { child, stdin })
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> bool {
+        self.stdin.write_all(bytes).is_ok()
+    }
+}
+
+impl Drop for LiveStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn audio_thread_loop(
+    backend: AudioBackend,
+    shared: Arc<Mutex<SharedState>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut voice_1d = RadarVoice::new(660.0);
+    let mut voice_x = RadarVoice::new(440.0);
+    let mut voice_y = RadarVoice::new(700.0);
+    let mut chord_phase = 0.0_f32;
+    let mut chord_amp = 0.0_f32;
+
+    let mut cue_buf: Vec<f32> = Vec::new();
+    let mut cue_pos: usize = 0;
+
+    let mut stream: Option<LiveStream> = None;
+    let mut last_audible = Instant::now() - Duration::from_secs(10);
+    let mut bytes = Vec::with_capacity(CHUNK_SAMPLES * 2);
+
+    let chunk_dur = Duration::from_micros((CHUNK_SAMPLES as u64 * 1_000_000) / SAMPLE_RATE as u64);
+
+    while !stop.load(Ordering::Relaxed) {
+        let tick = Instant::now();
+        let snap = {
+            let Ok(mut st) = shared.lock() else {
+                break;
+            };
+            let s = *st;
+            st.pending_cue = None;
+            s
+        };
+
+        if let Some(cue) = snap.pending_cue {
+            cue_buf = synthesize_ui_cue(cue);
+            cue_pos = 0;
+        }
+
+        let radar_active = snap.enabled && !snap.held;
+        let has_cue = cue_pos < cue_buf.len();
+        let in_range = radar_active
+            && if snap.is_2d {
+                snap.primary_deg.abs() <= ACTIVE_RANGE_DEG
+                    || snap.secondary_deg.abs() <= ACTIVE_RANGE_DEG
+            } else {
+                snap.primary_deg.abs() <= ACTIVE_RANGE_DEG
+            };
+
+        if has_cue || in_range {
+            last_audible = Instant::now();
+            if stream.is_none() {
+                stream = LiveStream::open(&backend);
+            }
+        } else if stream.is_some() && last_audible.elapsed() > Duration::from_millis(1400) {
+            // Release PipeWire playback sink gracefully after 1.4s of full silence.
+            stream = None;
+        }
+
+        if let Some(st) = stream.as_mut() {
+            bytes.clear();
+            let dt = 1.0 / SAMPLE_RATE as f32;
+            let both_2d_locked = radar_active
+                && snap.is_2d
+                && snap.primary_deg.abs() <= LOCK_2D_AXIS_DEG
+                && snap.secondary_deg.abs() <= LOCK_2D_AXIS_DEG;
+
+            for _ in 0..CHUNK_SAMPLES {
+                let radar = if snap.is_2d {
+                    // Two distinct musical voices: X = lower C5 register, Y = upper G5 register
+                    let sx = voice_x.next_sample(
+                        snap.primary_deg.abs(),
+                        LOCK_2D_AXIS_DEG,
+                        330.0,
+                        500.0,
+                        523.25, // C5 steady lock
+                        1.5,
+                        11.5,
+                        0.115,
+                        radar_active,
+                    );
+                    let sy = voice_y.next_sample(
+                        snap.secondary_deg.abs(),
+                        LOCK_2D_AXIS_DEG,
+                        620.0,
+                        760.0,
+                        783.99, // G5 steady lock (perfect fifth!)
+                        1.5,
+                        11.5,
+                        0.105,
+                        radar_active,
+                    );
+                    // Gentle C6 octave sparkle when BOTH X and Y are dead level!
+                    let tgt_c = if both_2d_locked { 0.055 } else { 0.0 };
+                    chord_amp += (tgt_c - chord_amp) * 0.012;
+                    chord_phase = (chord_phase + TAU * 1046.5 * dt) % TAU;
+                    let sc = chord_phase.sin() * chord_amp;
+                    // Decay 1D voice cleanly while in 2D mode
+                    let _ = voice_1d.next_sample(90.0, LOCK_1D_DEG, 520.0, 980.0, 1046.5, 1.6, 13.5, 0.0, false);
+                    sx + sy + sc
+                } else {
+                    // 1D Horizontal / Vertical Plumb radar -> continuous C6 steady tone at 0.0 deg
+                    let s1 = voice_1d.next_sample(
+                        snap.primary_deg.abs(),
+                        LOCK_1D_DEG,
+                        520.0,
+                        980.0,
+                        1046.5, // C6 steady continuous tone
+                        1.6,
+                        13.5,
+                        0.175,
+                        radar_active,
+                    );
+                    let _ = voice_x.next_sample(90.0, LOCK_2D_AXIS_DEG, 330.0, 500.0, 523.25, 1.5, 11.5, 0.0, false);
+                    let _ = voice_y.next_sample(90.0, LOCK_2D_AXIS_DEG, 620.0, 760.0, 783.99, 1.5, 11.5, 0.0, false);
+                    chord_amp *= 0.99;
+                    s1
+                };
+
+                let ui = if cue_pos < cue_buf.len() {
+                    let v = cue_buf[cue_pos];
+                    cue_pos += 1;
+                    v
+                } else {
+                    0.0
+                };
+
+                // Soft limiter keeping ES8389 peak cleanly <= 0.24 full-scale (zero distortion)
+                let mixed = (radar + ui).clamp(-0.24, 0.24);
+                let sample = (mixed * 32767.0) as i16;
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+
+            if !st.write_bytes(&bytes) {
+                stream = None;
+            }
+        } else {
+            thread::sleep(chunk_dur);
+            continue;
+        }
+
+        let elapsed = tick.elapsed();
+        if elapsed < chunk_dur {
+            thread::sleep(chunk_dur - elapsed);
         }
     }
 }
 
 enum AudioBackend {
-    PipeWire { program: PathBuf, runtime_dir: PathBuf },
-    Alsa { program: PathBuf },
+    PipeWire {
+        program: PathBuf,
+        runtime_dir: PathBuf,
+    },
+    Alsa {
+        program: PathBuf,
+    },
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -170,144 +464,62 @@ fn detect_audio_backend() -> Option<AudioBackend> {
     find_in_path("aplay").map(|program| AudioBackend::Alsa { program })
 }
 
-fn play_pcm(backend: &AudioBackend, samples: &[i16]) {
-    let mut cmd = match backend {
-        AudioBackend::PipeWire { program, runtime_dir } => {
-            let mut c = Command::new(program);
-            c.args([
-                "--playback",
-                "--rate",
-                "24000",
-                "--channels",
-                "1",
-                "--format",
-                "s16",
-                "--raw",
-                "--latency",
-                "30ms",
-                "-",
-            ]);
-            c.env("XDG_RUNTIME_DIR", runtime_dir);
-            c
-        }
-        AudioBackend::Alsa { program } => {
-            let mut c = Command::new(program);
-            c.args(["-q", "-f", "S16_LE", "-r", "24000", "-c", "1", "-t", "raw"]);
-            c
-        }
-    };
-    let Ok(mut child) = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for &s in samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        let _ = stdin.write_all(&bytes);
-    }
-    let _ = child.wait();
-}
-
-/// Synthesize warm, zero-clipping PCM tones (max peak <= 0.28 full-scale for ES8389 clarity).
-fn synthesize_cue(cue: SoundCue) -> Vec<i16> {
+fn synthesize_ui_cue(cue: SoundCue) -> Vec<f32> {
     match cue {
-        SoundCue::LevelLock => {
-            // Delicate crystal glass bell: C6 (1046.5Hz) + G6 (1568Hz) + faint C7 shimmer.
-            let dur = 0.165;
-            let n = (SAMPLE_RATE as f32 * dur) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let atk = (t / 0.006).min(1.0);
-                let rel = ((dur - t) / 0.006).clamp(0.0, 1.0);
-                let env1 = atk * rel * (-t * 24.0).exp();
-                let env2 = atk * rel * (-t * 36.0).exp();
-                let s = 0.60 * (TAU * 1046.5 * t).sin() * env1
-                    + 0.30 * (TAU * 1568.0 * t).sin() * env2
-                    + 0.10 * (TAU * 2093.0 * t).sin() * env2;
-                out.push((s * 0.26 * 32767.0) as i16);
-            }
-            out
-        }
-        SoundCue::ProximityTick { closeness } => {
-            // Subtle rising wooden/optical blip as you approach 0.0 deg.
-            let freq = 540.0 + 380.0 * closeness;
-            let dur = 0.026;
-            let n = (SAMPLE_RATE as f32 * dur) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let atk = (t / 0.0025).min(1.0);
-                let rel = ((dur - t) / 0.004).clamp(0.0, 1.0);
-                let env = atk * rel * (-t * 145.0).exp();
-                let s = (TAU * freq * t).sin() * env;
-                out.push((s * (0.11 + 0.07 * closeness) * 32767.0) as i16);
-            }
-            out
-        }
         SoundCue::KeyClick => {
-            // Crisp 14ms tactile mechanical micro-switch detent.
             let dur = 0.014;
             let n = (SAMPLE_RATE as f32 * dur) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let atk = (t / 0.0012).min(1.0);
-                let rel = ((dur - t) / 0.003).clamp(0.0, 1.0);
-                let env = atk * rel * (-t * 320.0).exp();
-                let s = (0.7 * (TAU * 1650.0 * t).sin() + 0.3 * (TAU * 720.0 * t).sin()) * env;
-                out.push((s * 0.15 * 32767.0) as i16);
-            }
-            out
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / SAMPLE_RATE as f32;
+                    let atk = (t / 0.0012).min(1.0);
+                    let rel = ((dur - t) / 0.003).clamp(0.0, 1.0);
+                    let env = atk * rel * (-t * 320.0).exp();
+                    (0.7 * (TAU * 1650.0 * t).sin() + 0.3 * (TAU * 720.0 * t).sin()) * env * 0.14
+                })
+                .collect()
         }
         SoundCue::ModeSwitch => {
-            // Soft mechanical rotary-dial detent.
             let dur = 0.032;
             let n = (SAMPLE_RATE as f32 * dur) as usize;
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let atk = (t / 0.003).min(1.0);
-                let rel = ((dur - t) / 0.004).clamp(0.0, 1.0);
-                let env = atk * rel * (-t * 110.0).exp();
-                let f = 420.0 + 260.0 * (t / dur);
-                let s = (TAU * f * t).sin() * env;
-                out.push((s * 0.16 * 32767.0) as i16);
-            }
-            out
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / SAMPLE_RATE as f32;
+                    let atk = (t / 0.003).min(1.0);
+                    let rel = ((dur - t) / 0.004).clamp(0.0, 1.0);
+                    let env = atk * rel * (-t * 110.0).exp();
+                    let f = 420.0 + 260.0 * (t / dur);
+                    (TAU * f * t).sin() * env * 0.15
+                })
+                .collect()
         }
-        SoundCue::ConfirmUp => two_note_chime(660.0, 990.0, 0.22),
-        SoundCue::ConfirmDown => two_note_chime(784.0, 523.25, 0.20),
+        SoundCue::ConfirmUp => two_note_chime(660.0, 990.0, 0.18),
+        SoundCue::ConfirmDown => two_note_chime(784.0, 523.25, 0.16),
         SoundCue::Calibrated => {
-            let mut a = two_note_chime(659.25, 880.0, 0.20);
-            let b = synthesize_cue(SoundCue::LevelLock);
-            a.extend_from_slice(&b);
+            let mut a = two_note_chime(659.25, 880.0, 0.17);
+            a.extend_from_slice(&two_note_chime(1046.5, 1318.5, 0.18));
             a
         }
     }
 }
 
-fn two_note_chime(f1: f32, f2: f32, gain: f32) -> Vec<i16> {
-    let note_len = (SAMPLE_RATE as f32 * 0.055) as usize;
-    let gap = (SAMPLE_RATE as f32 * 0.015) as usize;
-    let tail = (SAMPLE_RATE as f32 * 0.095) as usize;
+fn two_note_chime(f1: f32, f2: f32, gain: f32) -> Vec<f32> {
+    let note_len = (SAMPLE_RATE as f32 * 0.052) as usize;
+    let gap = (SAMPLE_RATE as f32 * 0.014) as usize;
+    let tail = (SAMPLE_RATE as f32 * 0.090) as usize;
     let mut out = Vec::with_capacity(note_len + gap + tail);
     for i in 0..note_len {
         let t = i as f32 / SAMPLE_RATE as f32;
-        let env = (t / 0.004).min(1.0) * (-t * 48.0).exp();
-        out.push(((TAU * f1 * t).sin() * env * gain * 32767.0) as i16);
+        let rel = ((0.052 - t) / 0.005).clamp(0.0, 1.0);
+        let env = (t / 0.004).min(1.0) * rel * (-t * 48.0).exp();
+        out.push((TAU * f1 * t).sin() * env * gain);
     }
-    out.resize(note_len + gap, 0);
+    out.resize(note_len + gap, 0.0);
     for i in 0..tail {
         let t = i as f32 / SAMPLE_RATE as f32;
-        let env = (t / 0.004).min(1.0) * (-t * 32.0).exp();
-        out.push(((TAU * f2 * t).sin() * env * gain * 32767.0) as i16);
+        let rel = ((0.090 - t) / 0.006).clamp(0.0, 1.0);
+        let env = (t / 0.004).min(1.0) * rel * (-t * 32.0).exp();
+        out.push((TAU * f2 * t).sin() * env * gain);
     }
     out
 }
