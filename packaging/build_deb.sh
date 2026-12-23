@@ -53,7 +53,7 @@ Upstream-Name: IMU (cp0-imu)
 Source: https://github.com/zhuzhe1983/cp0-IMU
 
 Files: *
-Copyright: 2026 Zhu Zhe <1917345+zhuzhe1983@users.noreply.github.com>
+Copyright: 2026 Zhu Zhe <zhuzhe1983@users.noreply.github.com>
 License: MIT
 
 See /usr/share/doc/cp0-imu/LICENSE for full license text.
@@ -67,7 +67,7 @@ cat > "$STAGE/DEBIAN/control" <<EOF
 Package: ${PKG}
 Version: ${VER}
 Architecture: ${ARCH}
-Maintainer: Zhu Zhe <1917345+zhuzhe1983@users.noreply.github.com>
+Maintainer: Zhu Zhe <zhuzhe1983@users.noreply.github.com>
 Installed-Size: ${INSTALLED_KB}
 Section: APPLaunch
 Priority: optional
