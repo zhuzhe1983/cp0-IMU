@@ -1,6 +1,24 @@
 # IMU (`cp0-imu`) — 5-Material Skeuomorphic Spirit Level for CardputerZero
 
+<p align="center">
+  <img src="share/images/cp0-imu.png" width="96" alt="IMU Spirit Level icon" />
+</p>
+
 A zero-dependency native Rust 60 FPS physical bubble level built specifically for M5Stack CardputerZero's `320×170` LCD, built-in `BMI270` IMU (`/sys/bus/iio/devices`), `/dev/input/cardputer-zero-internal` keyboard, and `ES8389` speaker.
+
+## Screenshots (5 Materials × 3 Auto-XYZ Orientations)
+
+![5x3 Material Matrix](store/screenshots/00_matrix_5x3.png)
+
+| Wood (Flat / Horiz) | Tool Plastic (Flat / Horiz) | Brass (Flat / Horiz) |
+| :---: | :---: | :---: |
+| ![Wood Flat](store/screenshots/01_wood_z_flat.png) | ![Plastic Flat](store/screenshots/02_plastic_z_flat.png) | ![Brass Flat](store/screenshots/03_brass_z_flat.png) |
+| ![Wood Horiz](store/screenshots/01_wood_x_horiz.png) | ![Plastic Horiz](store/screenshots/02_plastic_x_horiz.png) | ![Brass Horiz](store/screenshots/03_brass_x_horiz.png) |
+
+| Aluminum (Flat / Horiz) | Carbon Fiber (Flat / Horiz) | Vertical Plumb (`170×320`) |
+| :---: | :---: | :---: |
+| ![Aluminum Flat](store/screenshots/04_aluminum_z_flat.png) | ![Carbon Flat](store/screenshots/05_carbon_z_flat.png) | ![Wood Vert](store/screenshots/01_wood_y_vert.png) |
+| ![Aluminum Horiz](store/screenshots/04_aluminum_x_horiz.png) | ![Carbon Horiz](store/screenshots/05_carbon_x_horiz.png) | ![Carbon Vert](store/screenshots/05_carbon_y_vert.png) |
 
 ## 5 Cohesive Material Styles × 3 XYZ Orientations (15 Instruments)
 
